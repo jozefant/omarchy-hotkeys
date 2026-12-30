@@ -1,0 +1,100 @@
+# Weekly and on-change security scans.
+# Secret scan: gitleaks, with a baseline of known historical findings so only new leaks fail the job.
+# Dependency scan: pip-audit on every requirements file.
+# Code scan: ruff security rules (report only, because the code has known findings).
+# CodeQL runs separately, through the default setup in the repository settings.
+name: security
+
+on:
+  schedule:
+    - cron: "0 5 * * 1" # Monday 05:00 UTC
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks (checksum verified)
+        run: |
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          curl -sSfL -O "${base}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o checksums.txt "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz\$" checksums.txt | sha256sum -c -
+          tar -xzf "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks
+      - name: Scan
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Push and pull request scan only the new commits. Schedule scans the full history.
+          opts=()
+          if [ "$EVENT" = "pull_request" ]; then
+            opts=(--log-opts="${PR_BASE}..HEAD")
+          elif [ "$EVENT" = "push" ] && [ "${BEFORE#0000000}" = "$BEFORE" ]; then
+            opts=(--log-opts="${BEFORE}..HEAD")
+          fi
+          base=()
+          [ -f .gitleaks-baseline.json ] && base=(--baseline-path .gitleaks-baseline.json)
+          ./gitleaks git . --redact "${base[@]}" "${opts[@]}"
+
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Audit requirements files
+        run: |
+          mapfile -t files < <(git ls-files 'requirements*.txt' '**/requirements*.txt')
+          if [ "${#files[@]}" -eq 0 ]; then echo "No requirements files"; exit 0; fi
+          python -m pip install --quiet pip-audit
+          # CVE-2026-137940 (pillow): a crash in ImageMath, which this repository does not use.
+          # No fixed release exists. Remove this exception when pillow publishes one.
+          ignore=(--ignore-vuln CVE-2026-137940)
+          status=0
+          while IFS= read -r f; do
+            [ -s "$f" ] || continue
+            echo "::group::$f"
+            pip-audit -r "$f" "${ignore[@]}" || status=1
+            echo "::endgroup::"
+          done < <(git ls-files 'requirements*.txt' '**/requirements*.txt')
+          exit $status
+
+  code:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Ruff security rules (report only)
+        continue-on-error: true
+        run: |
+          python -m pip install --quiet ruff
+          # S101 assert, S311 random, S603 and S607 subprocess are accepted in these personal tools.
+          git ls-files -z '*.py' | xargs -0 -r ruff check --select S --ignore S101,S311,S603,S607 --output-format github
